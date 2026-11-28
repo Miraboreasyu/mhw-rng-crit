@@ -537,6 +537,13 @@ struct MhwRngHostApi {
                                                     std::uint32_t minVersion,
                                                     MhwRngServiceInfo* outInfo);
     void               (__fastcall *ReleaseService)(MhwRngServiceLease lease);
+
+    // ---- v3.6 Entropy & Quest Auto-Reseed Control Extensions (check `structSize` or use `MhwRng_Host*`) ----
+    std::uint64_t      (__fastcall *GenerateRandomSeed)();
+    bool               (__fastcall *SetAutoReseedOnQuest)(bool enabled);
+    bool               (__fastcall *IsAutoReseedOnQuestEnabled)();
+    bool               (__fastcall *SetAutoReseedSuppressed)(MhwRngPluginId selfId, bool suppressed);
+    bool               (__fastcall *IsAutoReseedSuppressed)();
 };
 #pragma pack(pop)
 
@@ -867,6 +874,50 @@ inline void MhwRng_HostReleaseService(const MhwRngHostApi* host, MhwRngServiceLe
     if (host->ReleaseService) host->ReleaseService(lease);
 }
 
+// ---- v3.6 Entropy & Quest Auto-Reseed Convenience Helpers (safe on older kernels) ----
+
+inline std::uint64_t MhwRng_HostGenerateRandomSeed(const MhwRngHostApi* host) noexcept {
+    if (!host) return 0ULL;
+    if (host->structSize < offsetof(MhwRngHostApi, GenerateRandomSeed) + sizeof(host->GenerateRandomSeed)) {
+        return 0ULL;
+    }
+    return host->GenerateRandomSeed ? host->GenerateRandomSeed() : 0ULL;
+}
+
+inline bool MhwRng_HostSetAutoReseedOnQuest(const MhwRngHostApi* host, bool enabled) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, SetAutoReseedOnQuest) + sizeof(host->SetAutoReseedOnQuest)) {
+        return false;
+    }
+    return host->SetAutoReseedOnQuest ? host->SetAutoReseedOnQuest(enabled) : false;
+}
+
+inline bool MhwRng_HostIsAutoReseedOnQuestEnabled(const MhwRngHostApi* host) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, IsAutoReseedOnQuestEnabled) + sizeof(host->IsAutoReseedOnQuestEnabled)) {
+        return false;
+    }
+    return host->IsAutoReseedOnQuestEnabled ? host->IsAutoReseedOnQuestEnabled() : false;
+}
+
+inline bool MhwRng_HostSetAutoReseedSuppressed(const MhwRngHostApi* host,
+                                               MhwRngPluginId selfId,
+                                               bool suppressed) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, SetAutoReseedSuppressed) + sizeof(host->SetAutoReseedSuppressed)) {
+        return false;
+    }
+    return host->SetAutoReseedSuppressed ? host->SetAutoReseedSuppressed(selfId, suppressed) : false;
+}
+
+inline bool MhwRng_HostIsAutoReseedSuppressed(const MhwRngHostApi* host) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, IsAutoReseedSuppressed) + sizeof(host->IsAutoReseedSuppressed)) {
+        return false;
+    }
+    return host->IsAutoReseedSuppressed ? host->IsAutoReseedSuppressed() : false;
+}
+
 template <typename ApiT>
 class MhwRngServiceGuard {
 public:
@@ -991,3 +1042,8 @@ MHW_RNG_API std::uint32_t        MhwRng_CaptureCallerRvas(const MhwRngDrawContex
                                                           std::uint32_t* outRvas,
                                                           std::uint32_t maxDepth);
 MHW_RNG_API void                 MhwRng_PumpMainThreadTicks();
+MHW_RNG_API std::uint64_t        MhwRng_GenerateRandomSeed();
+MHW_RNG_API bool                 MhwRng_SetAutoReseedOnQuest(bool enabled);
+MHW_RNG_API bool                 MhwRng_IsAutoReseedOnQuestEnabled();
+MHW_RNG_API bool                 MhwRng_SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed);
+MHW_RNG_API bool                 MhwRng_IsAutoReseedSuppressed();
