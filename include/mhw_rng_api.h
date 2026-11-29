@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-//  MHW Universal RNG Microkernel & Plugin SDK — Public C/C++ API (v3.5)
+//  MHW Universal RNG Microkernel & Plugin SDK — Public C/C++ API (v3.7)
 //  Core Module : nativePC\plugins\mhw_rng.dll
 //  Plugin Dir  : nativePC\plugins\mhw_rng\*.dll (Shadow-Copy Hot-Reloadable!)
 //  Target Game : Monster Hunter World: Iceborne 15.23 (Steam build 15539686)
@@ -544,6 +544,13 @@ struct MhwRngHostApi {
     bool               (__fastcall *IsAutoReseedOnQuestEnabled)();
     bool               (__fastcall *SetAutoReseedSuppressed)(MhwRngPluginId selfId, bool suppressed);
     bool               (__fastcall *IsAutoReseedSuppressed)();
+
+    // ---- v3.7 Thread-Local Fast-Path Bypass Extensions (check `structSize` or use `MhwRng_Host*`) ----
+    // Nestable per-thread bypass for `MtRandom` family (`src=1..6`) ONLY (`src=7..11` remain intercepted).
+    // Private `MtRandom` steps its own 4 words inline; global `MtRandom::sInstance` redirects to a
+    // thread-local Xorshift128 buffer and is NEVER mutated. Zero locks, atomics, slots, or observers.
+    void               (__fastcall *PushThreadFastBypass)();
+    void               (__fastcall *PopThreadFastBypass)();
 };
 #pragma pack(pop)
 
@@ -918,6 +925,28 @@ inline bool MhwRng_HostIsAutoReseedSuppressed(const MhwRngHostApi* host) noexcep
     return host->IsAutoReseedSuppressed ? host->IsAutoReseedSuppressed() : false;
 }
 
+// ---- v3.7 Thread-Local Fast-Path Bypass Convenience Helpers (safe on older kernels) ----
+
+inline bool MhwRng_HostPushThreadFastBypass(const MhwRngHostApi* host) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, PushThreadFastBypass) + sizeof(host->PushThreadFastBypass)) {
+        return false;
+    }
+    if (!host->PushThreadFastBypass) return false;
+    host->PushThreadFastBypass();
+    return true;
+}
+
+inline bool MhwRng_HostPopThreadFastBypass(const MhwRngHostApi* host) noexcept {
+    if (!host) return false;
+    if (host->structSize < offsetof(MhwRngHostApi, PopThreadFastBypass) + sizeof(host->PopThreadFastBypass)) {
+        return false;
+    }
+    if (!host->PopThreadFastBypass) return false;
+    host->PopThreadFastBypass();
+    return true;
+}
+
 template <typename ApiT>
 class MhwRngServiceGuard {
 public:
@@ -1047,3 +1076,5 @@ MHW_RNG_API bool                 MhwRng_SetAutoReseedOnQuest(bool enabled);
 MHW_RNG_API bool                 MhwRng_IsAutoReseedOnQuestEnabled();
 MHW_RNG_API bool                 MhwRng_SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed);
 MHW_RNG_API bool                 MhwRng_IsAutoReseedSuppressed();
+MHW_RNG_API void                 MhwRng_PushThreadFastBypass();
+MHW_RNG_API void                 MhwRng_PopThreadFastBypass();
