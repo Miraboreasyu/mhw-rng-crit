@@ -32,6 +32,7 @@
 
 #include <windows.h>
 #include <intrin.h>
+#include <type_traits>
 
 #include <algorithm>
 #include <array>
@@ -1242,6 +1243,20 @@ void __fastcall OnKernelLifecycle(const MhwRngEventInfo* info, void*) {
 
 void __fastcall OnWorldEvent(const MhwRngCustomEvent* ev, void*) {
     if (!ev || !ev->topic) return;
+    // Belt-and-suspenders alongside `MhwWorldApi::SyncBaseline`: do not wipe restored crit
+    // runtime streams on a rewind-induced `questElapsedTicks` backwards jump in the same quest.
+    if (std::strcmp(ev->topic, kMhwWorldEvQuestEnter) == 0 &&
+        ev->payload && ev->payloadSize >= sizeof(MhwWorldEventPayload)) {
+        const auto* wp = static_cast<const MhwWorldEventPayload*>(ev->payload);
+        const bool sameQuestRewind =
+            (wp->prev.inQuest != 0U) && (wp->curr.inQuest != 0U) &&
+            (wp->prev.questId == wp->curr.questId) && (wp->curr.questId != 0U) &&
+            (wp->prev.stageId == wp->curr.stageId) &&
+            (wp->prev.localPlayerPtr != 0ULL) &&
+            (wp->prev.localPlayerPtr == wp->curr.localPlayerPtr) &&
+            (wp->curr.questElapsedTicks >= 60);
+        if (sameQuestRewind) return;
+    }
     std::lock_guard<std::mutex> lk(g_stateMx);
     if (!g_autoResetOnQuest) return;
     ResetRuntimeStreamsLocked();
@@ -2499,12 +2514,135 @@ bool __fastcall Svc_CritApplyConfig(const char* modeCmd,
     return true;
 }
 
+constexpr std::uint32_t kCritRuntimeBlobMagic   = 0x42525243U; // 'CRRB'
+constexpr std::uint32_t kCritRuntimeBlobVersion = 1U;
+
+static_assert(std::is_trivially_copyable_v<BagBucket>,     "BagBucket must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<PrdBucket>,     "PrdBucket must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<LocalPrngSlot>, "LocalPrngSlot must be trivially copyable");
+
+#pragma pack(push, 1)
+struct CritRuntimeBlob {
+    std::uint32_t magic;
+    std::uint32_t version;
+    std::uint32_t totalBytes;
+    std::uint32_t reserved;
+
+    std::uint64_t ratioCursor;
+    std::uint64_t bresenhamAcc;
+    double        bankCredit;
+    BagBucket     bagBuckets[8];
+    PrdBucket     prdBuckets[8];
+    std::uint64_t lruSeq;
+    LocalPrngSlot localPrngSlots[16];
+
+    std::uint64_t totalHits;
+    std::uint64_t posCrits;
+    std::uint64_t negCrits;
+    double        mvSum;
+    double        mvCritSum;
+    std::uint8_t  lastHitValid;
+    std::int8_t   lastOutcome;
+    std::uint8_t  pad[2];
+    float         lastMv;
+    std::int32_t  lastLiveAff;
+    std::int32_t  lastEffAff;
+    float         lastMult;
+};
+#pragma pack(pop)
+
+std::uint32_t __fastcall Svc_CritCaptureRuntimeBlob(void* outBuf, std::uint32_t bufCap) noexcept {
+    constexpr std::uint32_t kNeeded = static_cast<std::uint32_t>(sizeof(CritRuntimeBlob));
+    if (!outBuf || bufCap == 0U) {
+        return kNeeded;
+    }
+    if (bufCap < kNeeded) {
+        return 0U;
+    }
+
+    CritRuntimeBlob blob{};
+    {
+        std::lock_guard<std::mutex> lk(g_stateMx);
+        blob.magic        = kCritRuntimeBlobMagic;
+        blob.version      = kCritRuntimeBlobVersion;
+        blob.totalBytes   = kNeeded;
+        blob.reserved     = 0U;
+        blob.ratioCursor  = static_cast<std::uint64_t>(g_ratioCursor);
+        blob.bresenhamAcc = g_bresenhamAcc;
+        blob.bankCredit   = g_bankCredit;
+        std::memcpy(blob.bagBuckets,     g_bagBuckets.data(),     sizeof(blob.bagBuckets));
+        std::memcpy(blob.prdBuckets,     g_prdBuckets.data(),     sizeof(blob.prdBuckets));
+        blob.lruSeq       = g_lruSeq;
+        std::memcpy(blob.localPrngSlots, g_localPrngSlots.data(), sizeof(blob.localPrngSlots));
+        blob.totalHits    = g_totalHits;
+        blob.posCrits     = g_posCrits;
+        blob.negCrits     = g_negCrits;
+        blob.mvSum        = g_mvSum;
+        blob.mvCritSum    = g_mvCritSum;
+        blob.lastHitValid = g_lastHitValid ? 1U : 0U;
+        blob.lastOutcome  = g_lastOutcome;
+        blob.lastMv       = g_lastMv;
+        blob.lastLiveAff  = g_lastLiveAff;
+        blob.lastEffAff   = g_lastEffAff;
+        blob.lastMult     = g_lastMult;
+    }
+    std::memcpy(outBuf, &blob, sizeof(blob));
+    return kNeeded;
+}
+
+bool __fastcall Svc_CritRestoreRuntimeBlob(const void* buf, std::uint32_t bufSize) noexcept {
+    constexpr std::uint32_t kNeeded = static_cast<std::uint32_t>(sizeof(CritRuntimeBlob));
+    if (!buf || bufSize < kNeeded) return false;
+
+    CritRuntimeBlob blob{};
+    std::memcpy(&blob, buf, sizeof(blob));
+    if (blob.magic != kCritRuntimeBlobMagic ||
+        blob.version != kCritRuntimeBlobVersion ||
+        blob.totalBytes != kNeeded) {
+        return false;
+    }
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        if (blob.bagBuckets[i].size > 64U || blob.bagBuckets[i].cursor > 64U) {
+            return false;
+        }
+        if (blob.bagBuckets[i].valid && (blob.bagBuckets[i].affPct < 0 || blob.bagBuckets[i].affPct > 100)) {
+            return false;
+        }
+        if (blob.prdBuckets[i].valid && (blob.prdBuckets[i].affPct < 0 || blob.prdBuckets[i].affPct > 100)) {
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_stateMx);
+    g_ratioCursor  = static_cast<std::size_t>(blob.ratioCursor);
+    g_bresenhamAcc = blob.bresenhamAcc;
+    g_bankCredit   = blob.bankCredit;
+    std::memcpy(g_bagBuckets.data(),     blob.bagBuckets,     sizeof(blob.bagBuckets));
+    std::memcpy(g_prdBuckets.data(),     blob.prdBuckets,     sizeof(blob.prdBuckets));
+    g_lruSeq       = blob.lruSeq;
+    std::memcpy(g_localPrngSlots.data(), blob.localPrngSlots, sizeof(blob.localPrngSlots));
+    g_totalHits    = blob.totalHits;
+    g_posCrits     = blob.posCrits;
+    g_negCrits     = blob.negCrits;
+    g_mvSum        = blob.mvSum;
+    g_mvCritSum    = blob.mvCritSum;
+    g_lastHitValid = (blob.lastHitValid != 0U);
+    g_lastOutcome  = blob.lastOutcome;
+    g_lastMv       = blob.lastMv;
+    g_lastLiveAff  = blob.lastLiveAff;
+    g_lastEffAff   = blob.lastEffAff;
+    g_lastMult     = blob.lastMult;
+    return true;
+}
+
 const MhwCritServiceApi kCritServiceApi = {
     sizeof(MhwCritServiceApi),
     kMhwCritApiVersion,
     &Svc_CritGetTotalHits,
     &Svc_CritGetConfigSnapshot,
-    &Svc_CritApplyConfig
+    &Svc_CritApplyConfig,
+    &Svc_CritCaptureRuntimeBlob,
+    &Svc_CritRestoreRuntimeBlob
 };
 
 const MhwRngPluginDescriptor kPluginDesc = {

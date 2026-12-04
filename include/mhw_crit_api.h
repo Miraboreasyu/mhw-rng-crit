@@ -54,15 +54,37 @@ struct MhwCritServiceApi {
         const char* rateStr,
         char*       outErr,
         std::size_t errCap);
+
+    // ---- structSize-gated tail (apiVersion remains 1; check structSize >= kMhwCritServiceApiRuntimeBlobSize) ----
+    // Captures live mutable quest-time Crit runtime state (ratio/bank/bag/prd/prng/telemetry POD)
+    // into a versioned blob under `g_stateMx`.
+    // Probe required size with `(nullptr, 0)`; returns bytes written on success, or `0` if `bufCap` is too small.
+    std::uint32_t (__fastcall *CaptureRuntimeBlob)(void* outBuf, std::uint32_t bufCap);
+
+    // Atomically validates (magic/version/size/bounds) and restores live mutable quest-time
+    // Crit runtime state under `g_stateMx`. On failure, live state is NOT modified.
+    bool (__fastcall *RestoreRuntimeBlob)(const void* buf, std::uint32_t bufSize);
 };
 #pragma pack(pop)
+
+constexpr std::size_t kMhwCritServiceApiV1Size =
+    offsetof(MhwCritServiceApi, ApplyConfig) + sizeof(MhwCritServiceApi::ApplyConfig);
+constexpr std::size_t kMhwCritServiceApiRuntimeBlobSize =
+    offsetof(MhwCritServiceApi, RestoreRuntimeBlob) + sizeof(MhwCritServiceApi::RestoreRuntimeBlob);
+
+inline bool MhwCrit_HasRuntimeBlobApi(const MhwCritServiceApi* crit) noexcept {
+    return crit &&
+           crit->structSize >= kMhwCritServiceApiRuntimeBlobSize &&
+           crit->CaptureRuntimeBlob != nullptr &&
+           crit->RestoreRuntimeBlob != nullptr;
+}
 
 // ---- Inline Service Convenience Helpers (Graceful No-Op when `rng_crit.dll` is unloaded) ----
 
 inline bool MhwCrit_TryGetTotalHits(const MhwRngHostApi* host,
                                     std::uint64_t* outHits) noexcept {
     if (!host || !outHits) return false;
-    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion);
+    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
     if (!crit || !crit->GetTotalHits) return false;
     *outHits = crit->GetTotalHits();
     return true;
@@ -74,7 +96,7 @@ inline bool MhwCrit_TryGetConfigSnapshot(const MhwRngHostApi* host,
                                          char*       outRateStr,
                                          std::size_t rateCap) noexcept {
     if (!host) return false;
-    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion);
+    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
     if (!crit || !crit->GetConfigSnapshot) return false;
     return crit->GetConfigSnapshot(outModeCmd, modeCap, outRateStr, rateCap);
 }
@@ -85,7 +107,27 @@ inline bool MhwCrit_TryApplyConfig(const MhwRngHostApi* host,
                                    char*       outErr,
                                    std::size_t errCap) noexcept {
     if (!host) return false;
-    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion);
+    MhwRngServiceGuard<MhwCritServiceApi> crit(host, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
     if (!crit || !crit->ApplyConfig) return false;
     return crit->ApplyConfig(modeCmd, rateStr, outErr, errCap);
+}
+
+inline std::uint32_t MhwCrit_TryCaptureRuntimeBlob(const MhwRngHostApi* host,
+                                                   void* outBuf,
+                                                   std::uint32_t bufCap) noexcept {
+    if (!host) return 0U;
+    MhwRngServiceGuard<MhwCritServiceApi> crit(
+        host, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiRuntimeBlobSize);
+    if (!crit || !crit->CaptureRuntimeBlob) return 0U;
+    return crit->CaptureRuntimeBlob(outBuf, bufCap);
+}
+
+inline bool MhwCrit_TryRestoreRuntimeBlob(const MhwRngHostApi* host,
+                                          const void* buf,
+                                          std::uint32_t bufSize) noexcept {
+    if (!host || !buf || bufSize == 0U) return false;
+    MhwRngServiceGuard<MhwCritServiceApi> crit(
+        host, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiRuntimeBlobSize);
+    if (!crit || !crit->RestoreRuntimeBlob) return false;
+    return crit->RestoreRuntimeBlob(buf, bufSize);
 }

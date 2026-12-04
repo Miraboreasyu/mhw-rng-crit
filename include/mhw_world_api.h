@@ -81,21 +81,39 @@ struct MhwWorldApi {
     bool           (__fastcall *FormatWorldSummary)(char* outBuf,
                                                     std::size_t bufCap,
                                                     bool english);
+
+    // ---- structSize-gated tail (apiVersion remains 1; check structSize >= kMhwWorldApiSyncBaselineSize) ----
+    // Silently re-anchors `mhw_world`'s cached baseline (`g_state`, `g_lastQuestPlayerPtr`) to live
+    // game memory WITHOUT incrementing `sessionGen` or emitting any `mhw.world.*` transition events.
+    // Intended for TAS rewind/savestate engines immediately after RAM writeback so rewinding
+    // `questElapsedTicks` > 60 frames does not trigger a false `mhw.world.quest_enter` reset.
+    bool           (__fastcall *SyncBaseline)(MhwWorldState* outState);
 };
 #pragma pack(pop)
+
+constexpr std::size_t kMhwWorldApiV1Size =
+    offsetof(MhwWorldApi, FormatWorldSummary) + sizeof(MhwWorldApi::FormatWorldSummary);
+constexpr std::size_t kMhwWorldApiSyncBaselineSize =
+    offsetof(MhwWorldApi, SyncBaseline) + sizeof(MhwWorldApi::SyncBaseline);
+
+inline bool MhwWorld_HasSyncBaseline(const MhwWorldApi* world) noexcept {
+    return world &&
+           world->structSize >= kMhwWorldApiSyncBaselineSize &&
+           world->SyncBaseline != nullptr;
+}
 
 // ---- Inline Service Convenience Helpers (Graceful No-Op when `mhw_world.dll` is unloaded) ----
 
 inline bool MhwWorld_TryGetState(const MhwRngHostApi* host, MhwWorldState* outState) noexcept {
     if (!host || !outState) return false;
-    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion);
+    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion, kMhwWorldApiV1Size);
     if (!world || !world->GetState) return false;
     return world->GetState(outState);
 }
 
 inline bool MhwWorld_TryRefreshState(const MhwRngHostApi* host, MhwWorldState* outState) noexcept {
     if (!host || !outState) return false;
-    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion);
+    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion, kMhwWorldApiV1Size);
     if (!world || !world->RefreshStateNow) return false;
     return world->RefreshStateNow(outState);
 }
@@ -106,7 +124,7 @@ inline bool MhwWorld_TryDisplayPopup(const MhwRngHostApi* host,
                                      float delaySec = 0.0f,
                                      std::uint8_t flags = 0U) noexcept {
     if (!host || !utf8Msg || utf8Msg[0] == '\0') return false;
-    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion);
+    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion, kMhwWorldApiV1Size);
     if (!world || !world->DisplayPopupAsync) return false;
     return world->DisplayPopupAsync(utf8Msg, durationSec, delaySec, flags);
 }
@@ -116,7 +134,16 @@ inline bool MhwWorld_TryFormatSummary(const MhwRngHostApi* host,
                                       std::size_t bufCap,
                                       bool english) noexcept {
     if (!host || !outBuf || bufCap == 0U) return false;
-    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion);
+    MhwRngServiceGuard<MhwWorldApi> world(host, kMhwWorldServiceName, kMhwWorldServiceVersion, kMhwWorldApiV1Size);
     if (!world || !world->FormatWorldSummary) return false;
     return world->FormatWorldSummary(outBuf, bufCap, english);
+}
+
+inline bool MhwWorld_TrySyncBaseline(const MhwRngHostApi* host,
+                                     MhwWorldState* outState = nullptr) noexcept {
+    if (!host) return false;
+    MhwRngServiceGuard<MhwWorldApi> world(
+        host, kMhwWorldServiceName, kMhwWorldServiceVersion, kMhwWorldApiSyncBaselineSize);
+    if (!world || !world->SyncBaseline) return false;
+    return world->SyncBaseline(outState);
 }
