@@ -1,8 +1,8 @@
 # `rng_crit` —— 攻击会心率与分配模式控制插件
 
-- **插件标识**：`crit`（编译产物 `rng_crit.dll`，版本 `1.0.0`）
+- **插件标识**：`crit`（编译产物 `rng_crit.dll`，版本 `1.1.0`）
 - **源码位置**：[crit_plugin.cpp](crit_plugin.cpp)
-- **宿主依赖**：`mhw_rng.dll`（Plugin SDK `kMhwRngApiVersion == 3`，头文件 [mhw_rng_api.h](include/mhw_rng_api.h)）
+- **宿主与伴生依赖**：`mhw_rng.dll`（Plugin SDK `kMhwRngApiVersion == 3` v3.7，头文件 [mhw_rng_api.h](include/mhw_rng_api.h)）；对外提供 `"mhw.crit"` v1 伴生服务（[mhw_crit_api.h](include/mhw_crit_api.h)），可选订阅 `mhw.world` 事件（[mhw_world_api.h](include/mhw_world_api.h)）
 - **接入点位**：
   - MIRA 内核 RNG 槽位：`RVA 0x01F606D6`（`pl.crit_seed`，动作起手抽样与 `Epoch`/`Seed`/快照联动）
   - 插件内自包含热重载钩子：`RVA 0x01F51380`（`FUN_141f51380`，仅拦截本地主玩家，远程队友 100% 原版放行）
@@ -18,6 +18,7 @@
 1. **阶段一：动作起手 RNG 抽样（`0x141f605f0` / `RVA 0x01F606D6`）**
    - 本地主玩家（`[uPlayer + 0x8938] & 1` 为真）在动作起手时调用 `MtRandom::nrand(&sInstance)`，截取低 27 位种子 `S = raw & 0x07FFFFFF` 写入 `[uPlayer + 0x8818]`，将 32 位移位工作种子 `seed32 = (S << 27) | S` 写入 `[uPlayer + 0x881C]`，并清零命中游标 `[uPlayer + 0x8820] = 0`。
    - 联机发包（`0x14119c27c..29c`）仅打包 `([uPlayer + 0xAB18] << 27) | S`（高 5 位异常游标 + 低 27 位会心种子）发送；接收端经 `0x1411b4a10 -> 0x141f73a10` 解包并拼接出完全一致的 `seed32`，从而使同招多段攻击各客户端表现一致。
+   - **模式切换与 `peer_beacon` Option B 联机门控兼容性**：当 `rng_crit` 处于 `off`（`kVanilla`）或 `observe`（`kObserve`）时，若微内核处于全局 `Takeover` 模式，`OnCritSeedPre` 返回 `kMhwRngActionContinue`（保留微内核确定性派生流不受原版 `sInstance` 扰动）；仅在 `Selective` 模式下返回 `kMhwRngActionBypass` 交还原版 `sInstance`。同时微内核 `peer_beacon` 采用 Option B 远端玩家门控（`HasRemotePlayer()`）：单人在线（无远端联机玩家且未开启 `self_check`）时不会对会心低 27 位种子做额外编码，仅在存在远端队友或显式开启 `self_check` 时触发。
 2. **阶段二：命中实时会心判定与倍率计算（`0x141f51380`）**
    - 命中瞬间不再调用 `nrand`，而是将 `[uPlayer + 0x881C]` 按 `[uPlayer + 0x8820]` 逐位循环旋转并与通过 `0x1411c1f50` + `0x1411b9950` 实时求出的面板+弱特+软化会心率比对，将结果 `+1`（正会心）/ `0`（普通）/ `-1`（负会心）写入 `atkParam + 0x160`。
    - 随后按判定结果调用原生超会心倍率表 `0x1411c0940`（`1.25x..1.40x`）或负会心倍率 `0x1411c0620`（`0.75x`）缩放物理伤害。
@@ -67,6 +68,8 @@
 
 > [!NOTE]
 > 所有已施加的正会心/负会心结果均写回标准 `cAttackParam+0x160` 与物理伤害 `+0x20`，并与原版超会心（`1.25~1.40x`）、属性会心/真属会、特殊会心及红/蓝暴击特效 100% 原生联动。
+>
+> **伴生服务 `"mhw.crit"` v1（[`include/mhw_crit_api.h`](include/mhw_crit_api.h)）**：`rng_crit` 向宿主注册 `"mhw.crit"` v1 服务，允许 TAS 重放/回退等伴生插件查询累计命中数（`GetTotalHits`）、导出全部 8 种模式与 `rate` 的规范快照（`GetConfigSnapshot`）、静默原子应用配置（`ApplyConfig`），以及通过带 `'CRRB'` 魔数校验的 `CaptureRuntimeBlob` / `RestoreRuntimeBlob` 在读档/回退时无损保存与还原 `ratioCursor`、`bresenhamAcc`、`bankCredit`、`bagBuckets`、`prdBuckets`、`localPrngSlots` 与命中遥测。
 
 ---
 
