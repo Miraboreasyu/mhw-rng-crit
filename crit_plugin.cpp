@@ -311,7 +311,10 @@ void EmitAbsJmp14(std::uint8_t* dst, std::uintptr_t target) noexcept {
     std::memcpy(dst + 6U, &t64, 8);
 }
 
-std::uintptr_t AllocNearPage(std::uintptr_t anchor, std::size_t size) noexcept {
+std::uintptr_t AllocNearPage(std::uintptr_t anchor,
+                             std::uintptr_t anchorUp,
+                             std::uintptr_t anchorDown,
+                             std::size_t size) noexcept {
     SYSTEM_INFO si{};
     ::GetSystemInfo(&si);
     const std::uintptr_t gran  = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000ULL;
@@ -324,8 +327,41 @@ std::uintptr_t AllocNearPage(std::uintptr_t anchor, std::size_t size) noexcept {
     const std::uintptr_t maxAddr = (std::min<std::uintptr_t>)(anchor + 0x7E000000ULL, sysHi);
     if (maxAddr <= minAddr + size) return 0;
 
-    std::uintptr_t cur = anchor;
-    for (int iter = 0; iter < 1000000 && cur > minAddr; ++iter) {
+    if (anchorUp < minAddr) anchorUp = minAddr;
+    if (anchorUp > maxAddr) anchorUp = maxAddr;
+    if (anchorDown < minAddr) anchorDown = minAddr;
+    if (anchorDown > maxAddr) anchorDown = maxAddr;
+
+    // 1. Scan upward from anchorUp (exeEnd) first to immediately hit free VA above the game image (~0-1 ms)
+    //    without walking fragmented sub-4GB/anti-tamper VADs below exeBase.
+    std::uintptr_t cur = (anchorUp + gran - 1ULL) & ~(gran - 1ULL);
+    if (cur < minAddr) cur = (minAddr + gran - 1ULL) & ~(gran - 1ULL);
+    for (int iter = 0; iter < 65536 && cur + size <= maxAddr; ++iter) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
+        const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        const auto regEnd  = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const std::uintptr_t lo = (std::max)(minAddr, regBase);
+            const std::uintptr_t hi = (std::min)(maxAddr, regEnd);
+            std::uintptr_t cand = (lo + gran - 1ULL) & ~(gran - 1ULL);
+            for (int tries = 0; tries < 64 && cand + size <= hi; ++tries) {
+                if (void* p = ::VirtualAlloc(reinterpret_cast<void*>(cand), size,
+                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                    return reinterpret_cast<std::uintptr_t>(p);
+                }
+                cand += gran;
+            }
+        }
+        if (regEnd <= cur || regEnd >= maxAddr) break;
+        const std::uintptr_t next = (regEnd + gran - 1ULL) & ~(gran - 1ULL);
+        if (next <= cur || next >= maxAddr) break;
+        cur = next;
+    }
+
+    // 2. Scan downward from anchorDown (exeBase) on granularity-aligned boundaries.
+    cur = anchorDown & ~(gran - 1ULL);
+    for (int iter = 0; iter < 65536 && cur > minAddr; ++iter) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur - 1U), &mbi, sizeof(mbi)) == 0) break;
         const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
@@ -335,7 +371,7 @@ std::uintptr_t AllocNearPage(std::uintptr_t anchor, std::size_t size) noexcept {
             const std::uintptr_t hi = (std::min)(cur, regEnd);
             if (hi >= lo + size) {
                 std::uintptr_t cand = (hi - size) & ~(gran - 1ULL);
-                for (int tries = 0; tries < 4096 && cand >= lo; ++tries) {
+                for (int tries = 0; tries < 64 && cand >= lo; ++tries) {
                     if (cand + size <= hi) {
                         if (void* p = ::VirtualAlloc(reinterpret_cast<void*>(cand), size,
                                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
@@ -348,29 +384,9 @@ std::uintptr_t AllocNearPage(std::uintptr_t anchor, std::size_t size) noexcept {
             }
         }
         if (regBase <= minAddr || regBase >= cur) break;
-        cur = regBase;
-    }
-
-    cur = anchor;
-    for (int iter = 0; iter < 1000000 && cur + size <= maxAddr; ++iter) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
-        const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        const auto regEnd  = regBase + mbi.RegionSize;
-        if (mbi.State == MEM_FREE) {
-            const std::uintptr_t lo = (std::max)(minAddr, regBase);
-            const std::uintptr_t hi = (std::min)(maxAddr, regEnd);
-            std::uintptr_t cand = (lo + gran - 1ULL) & ~(gran - 1ULL);
-            for (int tries = 0; tries < 4096 && cand + size <= hi; ++tries) {
-                if (void* p = ::VirtualAlloc(reinterpret_cast<void*>(cand), size,
-                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
-                    return reinterpret_cast<std::uintptr_t>(p);
-                }
-                cand += gran;
-            }
-        }
-        if (regEnd <= cur || regEnd >= maxAddr) break;
-        cur = regEnd;
+        const std::uintptr_t next = regBase & ~(gran - 1ULL);
+        if (next <= minAddr || next >= cur) break;
+        cur = next;
     }
 
     void* rejected[32]{};
@@ -1106,7 +1122,8 @@ bool InstallCritDetour(std::uintptr_t exeBase) noexcept {
         return false;
     }
 
-    const std::uintptr_t page = AllocNearPage(site, 0x1000U);
+    const std::uintptr_t upAnchor = (g_host && g_host->exeEnd > site) ? g_host->exeEnd : site;
+    const std::uintptr_t page = AllocNearPage(site, upAnchor, exeBase, 0x1000U);
     if (!page || !InRel32(site + 5U, page)) {
         if (page) ::VirtualFree(reinterpret_cast<void*>(page), 0, MEM_RELEASE);
         return false;
